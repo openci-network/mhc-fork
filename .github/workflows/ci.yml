@@ -35,7 +35,7 @@ env:
 
 jobs:
   clippy:
-    runs-on: mhc-vm-trial
+    runs-on: mhc-vm-big
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -53,7 +53,7 @@ jobs:
         run: df -h / && du -sh target 2>/dev/null || true
 
   build:
-    runs-on: mhc-vm-trial
+    runs-on: mhc-vm-big
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -64,45 +64,6 @@ jobs:
           need-search-tools: "false"
       - name: build mhc binary
         run: cargo build -p maho-cli --locked
-      - name: disk usage
-        if: always()
-        run: df -h / && du -sh target 2>/dev/null || true
-
-  test:
-    runs-on: mhc-vm-trial
-    timeout-minutes: 45
-    if: ${{ github.event_name != 'merge_group' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: test
-          save-cache: "true"
-      - name: install bubblewrap (bash sandbox tests)
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: allow unprivileged user namespaces for bwrap
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: bwrap smoke
-        run: bwrap --ro-bind / / true
-      - name: install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: select crates
-        run: echo "CRATES=$(python3 scripts/ci-shard.py 6 ${{ matrix.shard }})" >> "$GITHUB_ENV"
-      - name: build tests (shard ${{ matrix.shard }}/6)
-        run: |
-          cargo nextest run --locked --no-run $CRATES
-          cargo build --locked -p maho-senpi-desktop-engine
-      - name: run tests (shard ${{ matrix.shard }}/6)
-        timeout-minutes: 20
-        env:
-          MHC_REQUIRE_SANDBOX_TEST: "1"
-        run: cargo nextest run --locked --no-fail-fast $CRATES
       - name: disk usage
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true

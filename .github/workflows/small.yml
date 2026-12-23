@@ -1,0 +1,72 @@
+name: r2-pack-small
+
+on:
+  push:
+    branches: [r2-cache-trial]
+  workflow_dispatch:
+
+concurrency:
+  group: small-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+  # CI builds are candidate builds: they embed the non-production test key so the
+  # `native_update_*` integration tests can sign and verify their fixture releases.
+  # Release builds (release.yml) set their own real key and channel.
+  MHC_RELEASE_PUBKEY_FILE: crates/maho-cli/tests/fixtures/release-test-key/test.pub
+  MHC_RELEASE_CHANNEL: candidate
+  # Full debuginfo for ~140 crates' test binaries is far larger than line tables.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  PROTOC_VERSION: "29.3"
+  # Must equal PINNED_VERSION in assets/omo-latest/skills/ast-grep/install.sh.
+  AST_GREP_VERSION: "0.45.0"
+  # Must equal SENPI_PIN in tools/golden/pin.mjs; golden tests refuse any other senpi commit.
+  SENPI_PIN: f01af134919f0bbf24b2887000e2142dfd290567
+  # NOTE: the golden fixtures pin the senpi commit the 22 cases were generated from
+  # (v2026.11.21-2). PINS.md's senpi row is the parity baseline (v2026.11.23) and
+  # moves only when every entry of its range reads port/ported/n/a. Do not conflate
+  # the two pins — tools/check-pins.mjs only requires SENPI_PIN to be an ancestor of
+  # the PINS.md row.
+
+jobs:
+  deny:
+    runs-on: mhc-vm-small
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  pins:
+    runs-on: mhc-vm-small
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: clone senpi
+        run: git clone --filter=blob:none https://github.com/code-yeongyu/senpi.git /tmp/senpi
+      - name: check pins
+        run: bun tools/check-pins.mjs --ancestry /tmp/senpi
+
+  repo-checks:
+    runs-on: mhc-vm-small
+    timeout-minutes: 20
+    if: ${{ github.event_name != 'merge_group' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: license audit
+        run: bun tools/license-audit.mjs
+      - name: package-native self-test (incl. the --mit staging)
+        if: ${{ !cancelled() }}
+        run: bun tools/package-native.mjs --self-test
+      - name: sync-upstream conflict handling
+        if: ${{ !cancelled() }}
+        run: bash scripts/sync-upstream.test.sh
+
