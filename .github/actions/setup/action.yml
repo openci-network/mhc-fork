@@ -37,7 +37,7 @@ runs:
       with:
         shared-key: ${{ inputs.cache-key }}
         cache-on-failure: true
-        save-if: ${{ github.ref == 'refs/heads/main' && inputs.save-cache == 'true' }}
+        save-if: ${{ inputs.save-cache == 'true' }}
 
     - name: protoc
       shell: bash
