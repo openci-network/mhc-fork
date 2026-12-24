@@ -934,6 +934,8 @@ pub enum EventKind {
     AgentStart,
     AgentEnd,
     AgentSettled,
+    AutoRetryStart,
+    AutoRetryEnd,
     UiPromptStart,
     UiPromptEnd,
     TurnStart,
@@ -953,6 +955,7 @@ pub enum EventKind {
     Input,
     InputDisposition,
     ProviderStreamEvent,
+    ProviderLoginStart,
     AgentBeforeSettle,
     SessionControlWake,
     ExternalMessageAdmitted,
@@ -960,7 +963,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 57] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -991,6 +994,8 @@ impl EventKind {
         Self::AgentStart,
         Self::AgentEnd,
         Self::AgentSettled,
+        Self::AutoRetryStart,
+        Self::AutoRetryEnd,
         Self::UiPromptStart,
         Self::UiPromptEnd,
         Self::TurnStart,
@@ -1010,6 +1015,7 @@ impl EventKind {
         Self::Input,
         Self::InputDisposition,
         Self::ProviderStreamEvent,
+        Self::ProviderLoginStart,
         Self::AgentBeforeSettle,
         Self::SessionControlWake,
         Self::ExternalMessageAdmitted,
@@ -1048,6 +1054,8 @@ impl EventKind {
             Self::AgentStart => "agent_start",
             Self::AgentEnd => "agent_end",
             Self::AgentSettled => "agent_settled",
+            Self::AutoRetryStart => "auto_retry_start",
+            Self::AutoRetryEnd => "auto_retry_end",
             Self::UiPromptStart => "ui_prompt_start",
             Self::UiPromptEnd => "ui_prompt_end",
             Self::TurnStart => "turn_start",
@@ -1067,6 +1075,7 @@ impl EventKind {
             Self::Input => "input",
             Self::InputDisposition => "input_disposition",
             Self::ProviderStreamEvent => "provider_stream_event",
+            Self::ProviderLoginStart => "provider_login_start",
             Self::AgentBeforeSettle => "agent_before_settle",
             Self::SessionControlWake => "session_control_wake",
             Self::ExternalMessageAdmitted => "external_message_admitted",
@@ -2131,6 +2140,12 @@ pub trait ExtensionContextActions: Send + Sync {
         true
     }
     fn request_reload(&self) -> ExtensionFuture<'_, ()>;
+    /// Re-reads only the model catalog (`models.json`) and answers whether it was re-read in place:
+    /// a veto or a disposed session leaves it as it was. The default falls back to a full
+    /// [`Self::request_reload`], so a host that cannot reload the catalog alone stays correct.
+    fn request_models_reload(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move { self.request_reload().await.map(|()| false) })
+    }
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
@@ -3159,6 +3174,9 @@ impl ExtensionContext {
     pub async fn request_reload(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.request_reload().await
     }
+    pub async fn request_models_reload(&self) -> Result<bool, ExtensionFailure> {
+        self.actions()?.request_models_reload().await
+    }
     pub async fn check_reload_veto(&self) -> Result<ReloadVetoDecision, ExtensionFailure> {
         let result = self.actions()?.check_reload_veto().await?;
         self.actions()?;
@@ -4018,6 +4036,13 @@ fn realign_context_entry_ids(
         .collect()
 }
 
+/// senpi `AutoRetryStartEvent.kind`: the provider named a rate or usage limit, or another failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoRetryWaitKind {
+    RateLimit,
+    Retry,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -4122,6 +4147,19 @@ pub enum ExtensionEvent {
         abort_source: Option<AbortSource>,
     },
     AgentSettled,
+    /// The run waits before it tries the provider again (senpi#8791): how long, which attempt, and whether the
+    /// provider named a rate or usage limit (`rate_limit`) or another failure (`retry`). Never the provider's words.
+    AutoRetryStart {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        kind: AutoRetryWaitKind,
+    },
+    /// The wait an `auto_retry_start` announced is over: the retry ran (`success`) or was given up.
+    AutoRetryEnd {
+        success: bool,
+        attempt: u32,
+    },
     UiPromptStart {
         kind: UiPromptKind,
         title: Option<String>,
@@ -4199,6 +4237,10 @@ pub enum ExtensionEvent {
         model: String,
         data: JsonValue,
     },
+    /// senpi `provider_login_start` (senpi#4438): awaited before a registered provider's OAuth login
+    /// runs, so an extension that pins an external CLI binary can prepare it. `signal` is the login's
+    /// abort signal and `progress` feeds the login UI's single progress line.
+    ProviderLoginStart(ProviderLoginStartEvent),
     AgentBeforeSettle {
         entries: Vec<JsonValue>,
         should_continue: bool,
@@ -4259,6 +4301,8 @@ impl ExtensionEvent {
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
             Self::AgentSettled => EventKind::AgentSettled,
+            Self::AutoRetryStart { .. } => EventKind::AutoRetryStart,
+            Self::AutoRetryEnd { .. } => EventKind::AutoRetryEnd,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,
             Self::UiPromptEnd { .. } => EventKind::UiPromptEnd,
             Self::TurnStart { .. } => EventKind::TurnStart,
@@ -4278,6 +4322,7 @@ impl ExtensionEvent {
             Self::Input(_) => EventKind::Input,
             Self::InputDisposition { .. } => EventKind::InputDisposition,
             Self::ProviderStreamEvent { .. } => EventKind::ProviderStreamEvent,
+            Self::ProviderLoginStart(_) => EventKind::ProviderLoginStart,
             Self::AgentBeforeSettle { .. } => EventKind::AgentBeforeSettle,
             Self::SessionControlWake { .. } => EventKind::SessionControlWake,
             Self::ExternalMessageAdmitted { .. } => EventKind::ExternalMessageAdmitted,
@@ -4285,6 +4330,27 @@ impl ExtensionEvent {
             Self::HeldWakesReleased { .. } => EventKind::HeldWakesReleased,
         }
     }
+}
+#[derive(Clone)]
+pub struct ProviderLoginProgress(Arc<dyn Fn(&str) + Send + Sync>);
+impl ProviderLoginProgress {
+    pub fn new(callback: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self(callback)
+    }
+    pub fn report(&self, message: &str) {
+        (self.0)(message);
+    }
+}
+impl fmt::Debug for ProviderLoginProgress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ProviderLoginProgress")
+    }
+}
+#[derive(Clone, Debug)]
+pub struct ProviderLoginStartEvent {
+    pub provider: String,
+    pub signal: maho_ai::utils::abort::AbortSignal,
+    pub progress: ProviderLoginProgress,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkPosition {
@@ -4657,6 +4723,11 @@ pub trait ExtensionCommandContextActions: Send + Sync {
         options: SwitchSessionOptions,
     ) -> ExtensionFuture<'a, SessionNavigationResult>;
     fn reload(&self) -> ExtensionFuture<'_, ()>;
+    /// Re-reads only the model catalog and answers whether it was re-read in place. The default falls
+    /// back to a full [`Self::reload`].
+    fn reload_models(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move { self.reload().await.map(|()| false) })
+    }
 }
 #[derive(Clone)]
 pub struct ExtensionCommandContext {
@@ -4740,6 +4811,10 @@ impl ExtensionCommandContext {
     pub async fn reload(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()?;
         self.actions.reload().await
+    }
+    pub async fn reload_models(&self) -> Result<bool, ExtensionFailure> {
+        self.runtime.assert_active()?;
+        self.actions.reload_models().await
     }
 }
 #[derive(Clone)]
@@ -5892,6 +5967,11 @@ pub type LiveCommandRegistrations = (
     BTreeMap<String, CommandContextHandler>,
 );
 pub type LiveEntryRenderers = BTreeMap<String, (EntryRenderer, Option<EntryRendererOptions>)>;
+pub type ProviderLoginStartHook =
+    Arc<dyn Fn(ProviderLoginStartEvent) -> ExtensionFuture<'static, ()> + Send + Sync>;
+pub type ProviderLoginStartHookWeak =
+    std::sync::Weak<dyn Fn(ProviderLoginStartEvent) -> ExtensionFuture<'static, ()> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct ExtensionRuntime {
     state: Arc<Mutex<RuntimeState>>,
@@ -5900,6 +5980,7 @@ pub struct ExtensionRuntime {
     registration_classifiers: Arc<Mutex<Vec<u64>>>,
     person_answer_pending: Arc<std::sync::atomic::AtomicBool>,
     subscriptions: Arc<Mutex<TrackedSubscriptions>>,
+    provider_login_start: Arc<Mutex<Option<ProviderLoginStartHookWeak>>>,
 }
 /// senpi `eventBusUnsubscribers`: host subscriptions released when the runtime retires.
 #[derive(Default)]
@@ -5936,7 +6017,14 @@ impl ExtensionRuntime {
             registration_classifiers: Arc::default(),
             person_answer_pending: self.person_answer_pending.clone(),
             subscriptions: self.subscriptions.clone(),
+            provider_login_start: self.provider_login_start.clone(),
         }
+    }
+    pub fn set_provider_login_start(&self, hook: Option<ProviderLoginStartHookWeak>) {
+        *self
+            .provider_login_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
     /// senpi `trackEventBusSubscription`: ties a host subscription to this runtime's lifetime.
     /// [`Self::invalidate`] runs every tracked unsubscribe once; the returned hook runs it early
@@ -6299,6 +6387,10 @@ impl ExtensionRuntime {
     }
     pub fn invalidate(&self, message: &str) {
         self.invalidate_state(message);
+        *self
+            .provider_login_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let released = std::mem::take(
             &mut self
                 .subscriptions
@@ -6618,10 +6710,54 @@ impl ExtensionRuntime {
     }
     pub fn register_provider(
         &self,
-        registration: ProviderRegistration,
+        mut registration: ProviderRegistration,
         path: &str,
     ) -> Result<(), ExtensionFailure> {
         self.assert_active()?;
+        // senpi#4438 `withProviderLoginStart`: a registered provider's OAuth login announces itself
+        // before it runs. A loading extension stages the registration and is wrapped at commit,
+        // where `registration_pending` is gone, so the wrapper is applied exactly once.
+        let is_pending = self
+            .registration_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !is_pending {
+            let login_start = self.provider_login_start.clone();
+            let emit: crate::provider_login_start::ProviderLoginStartEmitter =
+                Arc::new(move |event| {
+                    let dispatcher = login_start
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        if let Some(dispatcher) = dispatcher {
+                            dispatcher(event).await?;
+                        }
+                        Ok(())
+                    })
+                });
+            match &mut registration {
+                ProviderRegistration::Config { name, config } => {
+                    if let Some(oauth) = config.oauth.take() {
+                        config.oauth =
+                            Some(crate::provider_login_start::with_provider_login_start(
+                                name, oauth, emit,
+                            ));
+                    }
+                }
+                ProviderRegistration::ConfigOptions { name, options } => {
+                    if let Some(oauth) = options.config.oauth.take() {
+                        options.config.oauth =
+                            Some(crate::provider_login_start::with_provider_login_start(
+                                name, oauth, emit,
+                            ));
+                    }
+                }
+                ProviderRegistration::Native(_) => {}
+            }
+        }
         let config = match &registration {
             ProviderRegistration::Config { name, config } => Some((name, config.as_ref())),
             ProviderRegistration::ConfigOptions { name, options } => Some((name, &options.config)),

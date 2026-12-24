@@ -2473,6 +2473,165 @@ async fn session_context_entry_ids_stamp_projected_messages_only() {
 }
 
 #[tokio::test]
+async fn provider_hydration_projects_incomplete_assistant_blocks_without_touching_session_context()
+{
+    let thinking = json!({
+        "type": "thinking",
+        "thinking": "keep thought",
+        "thinkingSignature": "thinking-signature"
+    });
+    let signed = json!({
+        "type": "text",
+        "text": "keep",
+        "textSignature": "text-signature"
+    });
+    let empty = json!({ "type": "text", "text": "" });
+    let call = json!({
+        "type": "toolCall",
+        "name": "read",
+        "id": "native",
+        "arguments": { "path": "test" }
+    });
+    let expected_content = json!([
+        signed.clone(),
+        thinking.clone(),
+        signed.clone(),
+        empty.clone(),
+        call.clone()
+    ]);
+
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    let first = manager.append_message(json!({
+        "role": "user",
+        "content": "first",
+        "timestamp": 1
+    }));
+    let mixed = manager.append_message(json!({
+        "role": "assistant",
+        "content": [
+            signed.clone(),
+            { "type": "text", "text": 12 },
+            null,
+            thinking.clone(),
+            signed.clone(),
+            null,
+            empty.clone(),
+            call.clone()
+        ],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let only_incomplete = manager.append_message(json!({
+        "role": "assistant",
+        "content": [{ "type": "text" }, null, { "type": "text", "text": 12 }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 3
+    }));
+    let last = manager.append_message(json!({
+        "role": "user",
+        "content": "next",
+        "timestamp": 4
+    }));
+    let session = test_session_with_manager(manager);
+    let observed = Arc::new(Mutex::new(
+        Vec::<(Vec<AgentMessage>, Vec<Option<String>>)>::new(),
+    ));
+    let sink = observed.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:replay-hydration>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Context,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::Context {
+                messages,
+                entry_ids,
+                ..
+            } = event
+            else {
+                panic!("context event")
+            };
+            let stamps = entry_ids.get(messages).to_vec();
+            lock(&sink).push((messages.clone(), stamps));
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let raw_before = session.with_session_manager(|manager| manager.current_context());
+    let entries_before = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(raw_before.messages.len(), 4);
+    assert_eq!(raw_before.entry_ids.len(), 4);
+    assert_eq!(
+        raw_before.messages[2]["content"],
+        json!([{ "type": "text" }, null, { "type": "text", "text": 12 }])
+    );
+
+    session
+        .runtime_messages_tokenized
+        .store(true, Ordering::SeqCst);
+    let transform = session
+        .agent
+        .transform_context()
+        .expect("the provider request gate is installed with the extension runner");
+    let provider_messages = transform(Vec::new(), None).await;
+
+    assert_eq!(provider_messages.len(), 3);
+    assert_eq!(provider_messages[0].role(), "user");
+    assert_eq!(provider_messages[1].role(), "assistant");
+    assert_eq!(provider_messages[2].role(), "user");
+    let assistant = serde_json::to_value(&provider_messages[1]).expect("assistant JSON");
+    assert_eq!(assistant["provider"], "faux");
+    assert_eq!(assistant["model"], "faux-1");
+    assert_eq!(assistant["stopReason"], "stop");
+    assert_eq!(assistant["timestamp"], 2);
+    assert_eq!(assistant["content"], expected_content);
+
+    let expected_entry_ids = vec![
+        first["id"].as_str().map(str::to_owned),
+        mixed["id"].as_str().map(str::to_owned),
+        last["id"].as_str().map(str::to_owned),
+    ];
+    {
+        let captured = lock(&observed);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, provider_messages);
+        assert_eq!(captured[0].1, expected_entry_ids);
+    }
+    assert!(
+        expected_entry_ids
+            .iter()
+            .all(|entry_id| entry_id.as_deref() != only_incomplete["id"].as_str()),
+        "the dropped assistant entry must not stamp another message"
+    );
+
+    let raw_after = session.with_session_manager(|manager| manager.current_context());
+    assert_eq!(raw_after.messages, raw_before.messages);
+    assert_eq!(raw_after.entry_ids, raw_before.entry_ids);
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries()),
+        entries_before
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn tree_preparation_hook_observes_navigation_abort() {
     let session = test_session();
     let root = session.with_session_manager_mut(|manager| {
@@ -13367,6 +13526,32 @@ fn stream_request_settings_fill_unpinned_timeouts_retries_and_service_tier() {
         .apply_stream_request_settings(&model, &mut pinned)
         .expect("valid settings");
     assert_eq!(pinned.stream.request.timeout_ms, Some(5));
+}
+
+// senpi#8850 sdk.ts streamFn: an in-memory session (one that keeps no transcript) asks
+// subprocess-backed providers to keep no session record either; a persisted session does not.
+#[test]
+fn an_in_memory_session_marks_every_request_ephemeral_and_a_persisted_one_does_not() {
+    let model = test_model();
+    let transient = test_session();
+    let mut options = maho_ai::types::SimpleStreamOptions::default();
+    transient
+        .apply_stream_request_settings(&model, &mut options)
+        .expect("valid settings");
+    assert_eq!(
+        options.stream.extra.get("ephemeralSession"),
+        Some(&serde_json::json!(true))
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let persisted =
+        test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let mut durable = maho_ai::types::SimpleStreamOptions::default();
+    persisted
+        .apply_stream_request_settings(&model, &mut durable)
+        .expect("valid settings");
+    assert_eq!(durable.stream.extra.get("ephemeralSession"), None);
 }
 
 #[test]
@@ -31629,6 +31814,141 @@ async fn session_resumed_wake_starts_its_turn_under_the_unattended_hold_without_
         "a session-resumed turn records no engine-turn-start"
     );
     assert!(lock(&session.engine_turn_starts).is_empty());
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn an_extension_hears_the_retry_wait_and_its_end_without_the_providers_words() {
+    use maho_ext_api::{EventKind, EventResult, ExtensionEvent, ExtensionHandler};
+    let session = test_session();
+    let (observed, mut heard) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let start_observed = observed.clone();
+    let end_observed = observed;
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:retry-wait>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let start_handler: ExtensionHandler = Arc::new(move |event, _| {
+        let observed = start_observed.clone();
+        let seen = match &*event {
+            ExtensionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                kind,
+            } => json!({
+                "type": "auto_retry_start",
+                "attempt": attempt,
+                "maxAttempts": max_attempts,
+                "delayMs": delay_ms,
+                "kind": match kind {
+                    maho_ext_api::AutoRetryWaitKind::RateLimit => "rate_limit",
+                    maho_ext_api::AutoRetryWaitKind::Retry => "retry",
+                },
+            }),
+            other => panic!("unexpected start event {other:?}"),
+        };
+        Box::pin(async move {
+            // A handler still at work: an end emitted meanwhile must wait for it.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            observed.send(seen).expect("capture");
+            Ok(EventResult::None)
+        })
+    });
+    let end_handler: ExtensionHandler = Arc::new(move |event, _| {
+        let observed = end_observed.clone();
+        let seen = match &*event {
+            ExtensionEvent::AutoRetryEnd { success, attempt } => json!({
+                "type": "auto_retry_end",
+                "success": success,
+                "attempt": attempt,
+            }),
+            other => panic!("unexpected end event {other:?}"),
+        };
+        observed.send(seen).expect("capture");
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    extension
+        .handlers
+        .insert(EventKind::AutoRetryStart, vec![start_handler]);
+    extension
+        .handlers
+        .insert(EventKind::AutoRetryEnd, vec![end_handler]);
+    session
+        .set_extension_runner(ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let mut seen = Vec::new();
+    for (attempt, error_message, expected_kind) in [
+        (
+            1u32,
+            "HTTP 429: rate_limit_error secret-ish detail",
+            "rate_limit",
+        ),
+        (2u32, "overloaded_error secret-ish detail", "retry"),
+    ] {
+        session.emit(AgentSessionEvent::AutoRetryStart {
+            attempt,
+            max_attempts: 3,
+            delay_ms: 7,
+            error_message: error_message.into(),
+        });
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+            .await
+            .expect("bounded retry start")
+            .expect("retry start");
+        assert_eq!(heard["type"], "auto_retry_start");
+        assert_eq!(heard["attempt"], attempt);
+        assert_eq!(heard["maxAttempts"], 3);
+        assert!(heard["delayMs"].as_u64().is_some_and(|delay| delay > 0));
+        assert_eq!(heard["kind"], expected_kind);
+        seen.push(heard);
+    }
+    session.emit(AgentSessionEvent::AutoRetryEnd {
+        success: true,
+        attempt: 2,
+        final_error: Some("secret-ish detail".into()),
+    });
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+        .await
+        .expect("bounded retry end")
+        .expect("retry end");
+    assert_eq!(
+        ended,
+        json!({"type": "auto_retry_end", "success": true, "attempt": 2})
+    );
+    seen.push(ended);
+    session.emit(AgentSessionEvent::AutoRetryStart {
+        attempt: 3,
+        max_attempts: 3,
+        delay_ms: 7,
+        error_message: "overloaded_error secret-ish detail".into(),
+    });
+    session.emit(AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 3,
+        final_error: Some("secret-ish detail".into()),
+    });
+    for expected in ["auto_retry_start", "auto_retry_end"] {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+            .await
+            .expect("bounded retry event")
+            .expect("retry event");
+        assert_eq!(event["type"], expected);
+        seen.push(event);
+    }
+    for event in &seen {
+        assert!(event.get("errorMessage").is_none(), "{event}");
+        assert!(event.get("finalError").is_none(), "{event}");
+        assert!(!event.to_string().contains("secret-ish"), "{event}");
+    }
     session.dispose().await;
 }
 

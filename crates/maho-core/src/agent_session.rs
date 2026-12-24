@@ -1817,6 +1817,9 @@ pub struct AgentSessionInner {
         Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
     provider_wait_timing: Mutex<crate::delivery_timing::ProviderWait>,
+    /// The retry waits on their way to extensions, delivered one at a time so an end never overtakes its start.
+    retry_wait_events:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<maho_ext_api::ExtensionEvent>>>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
     /// senpi `RunStopFacts` of the run whose agent_end was bound, and the run restored from disk, which keeps exactly
@@ -3318,6 +3321,14 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .reload()
                 .await
                 .map(|_| ())
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
+    fn request_models_reload(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
+                .await
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
@@ -4930,6 +4941,14 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
+    fn reload_models(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
+                .await
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -6037,6 +6056,7 @@ impl AgentSession {
                 last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
                 provider_wait_timing: Default::default(),
+                retry_wait_events: Mutex::new(None),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
                 lifecycle_stop_facts: Mutex::new((None, restored_run_id)),
@@ -7287,11 +7307,8 @@ impl AgentSession {
             self.emit_entry_appended(&id);
         }
         if changed {
-            let messages = self
-                .with_session_manager(|manager| manager.current_context().messages)
-                .into_iter()
-                .map(session_message_from_value)
-                .collect::<Result<Vec<_>, _>>()
+            let messages = self.with_session_manager(|manager| manager.current_context().messages);
+            let messages = runtime_session_messages_from_values(messages)
                 .map_err(|error| error.to_string())?;
             self.agent.set_messages(messages);
             self.state().context_usage_cache = None;
@@ -13523,11 +13540,7 @@ impl AgentSession {
             self.with_session_manager_mut(|manager| manager.append_configuration_update(&effort));
         }
         let context = self.with_session_manager(|manager| manager.current_context());
-        let mut messages = context
-            .messages
-            .into_iter()
-            .map(session_message_from_value)
-            .collect::<Result<Vec<_>, _>>()
+        let mut messages = runtime_session_messages_from_values(context.messages)
             .map_err(|error| error.to_string())?;
         messages.extend(
             self.state()
@@ -17201,11 +17214,7 @@ impl AgentSession {
 
     fn rebuild_session_context(&self) -> Result<(), String> {
         let context = self.with_session_manager(|manager| manager.current_context());
-        let messages = context
-            .messages
-            .into_iter()
-            .map(session_message_from_value)
-            .collect::<Result<_, _>>()
+        let messages = runtime_session_messages_from_values(context.messages)
             .map_err(|error| error.to_string())?;
         if let Some((provider, id)) = context.model
             && let Some(model) = self.model_registry.find(&provider, &id)
@@ -19523,6 +19532,32 @@ impl AgentSession {
         self.rebuild_runtime_for_reload().await
     }
 
+    /// Reloads only the model catalog (`models.json`): re-reads the provider config, then
+    /// re-applies the scoped and favorite selections to the live session. Extensions, resources,
+    /// the system prompt and the extension runtime are left alone, and no reload `session_start`
+    /// is dispatched. A config watcher uses this for a models-only edit so the reload no longer
+    /// rebuilds the whole session (and blocks the runtime) while a slash command is typed.
+    ///
+    /// Like [`Self::reload`] it probes `session_before_reload` and holds the reload admission, so a
+    /// veto and a concurrent full reload still serialize. Answers whether the catalog was re-read.
+    pub async fn reload_models(&self) -> Result<bool, String> {
+        let _reload = self.reload_admission.lock().await;
+        // Like `reload`: a catalog reload that waited for the admission on a session disposed
+        // meanwhile has nothing left to veto or refresh.
+        if self.state().disposed {
+            return Ok(false);
+        }
+        if self.check_reload_veto().await?.cancelled {
+            return Ok(false);
+        }
+        // `modelRuntime.reloadConfig()` on a clone: the registry's runtime shares its config and
+        // provider state, so the session's live catalog re-reads models.json.
+        self.model_runtime().clone().reload_config().await;
+        self.refresh_model_scope_from_settings().await?;
+        self.refresh_current_model_from_registry();
+        Ok(true)
+    }
+
     /// senpi `applyProjectTrustChange` (senpi#3420): loads or unloads the project's code after the
     /// session's project trust changed (Full access left or re-entered). It rebuilds the runtime exactly
     /// like [`Self::reload`], but nothing can cancel it: no `session_before_reload` handler runs, so a
@@ -19606,6 +19641,40 @@ impl AgentSession {
             }
         }
         // Scopes resolve after the runner renewal re-registered extension-native providers.
+        self.refresh_model_scope_from_settings().await?;
+        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
+        // error handlers).
+        let has_bindings = {
+            let state = self.state();
+            state.extension_lifecycle_started
+                || state.extension_ui_context.is_some()
+                || state.extension_abort_handler.is_some()
+                || state.extension_error_listener.is_some()
+        };
+        // A headless reload without bindings starts its extensions too; only resource extension needs a host
+        // that bound them (senpi#8095, senpi#7546).
+        self.emit_reload_session_start().await;
+        if has_bindings {
+            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
+                .await;
+        }
+        // senpi refreshes the live model when the rebuilt runner replays provider registration.
+        // A models.json edit has no provider payload, so reload itself also copies the catalog
+        // model back onto the session. Otherwise the footer and the next turn keep the old window.
+        self.refresh_current_model_from_registry();
+        self.event_bus.emit(
+            SESSION_REBIND_CHANNEL,
+            &serde_json::json!({"reason": "reload"}),
+        );
+        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
+        // session sitting on a resume that the old runtime refused to admit.
+        self.resume_parked_engine_wakes();
+        Ok(maho_ext_api::ReloadVetoDecision::default())
+    }
+
+    /// Resolves `enabledModels`/`favoriteModels` against the live catalog and applies both to the
+    /// session. Shared by [`Self::rebuild_runtime_for_reload`] and [`Self::reload_models`].
+    async fn refresh_model_scope_from_settings(&self) -> Result<(), String> {
         let available = self
             .model_runtime()
             .get_available(None)
@@ -19654,34 +19723,7 @@ impl AgentSession {
                 .to_vec(),
         ));
         self.set_favorite_models(resolve_scope(favorite_patterns));
-        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
-        // error handlers).
-        let has_bindings = {
-            let state = self.state();
-            state.extension_lifecycle_started
-                || state.extension_ui_context.is_some()
-                || state.extension_abort_handler.is_some()
-                || state.extension_error_listener.is_some()
-        };
-        // A headless reload without bindings starts its extensions too; only resource extension needs a host
-        // that bound them (senpi#8095, senpi#7546).
-        self.emit_reload_session_start().await;
-        if has_bindings {
-            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
-                .await;
-        }
-        // senpi refreshes the live model when the rebuilt runner replays provider registration.
-        // A models.json edit has no provider payload, so reload itself also copies the catalog
-        // model back onto the session. Otherwise the footer and the next turn keep the old window.
-        self.refresh_current_model_from_registry();
-        self.event_bus.emit(
-            SESSION_REBIND_CHANNEL,
-            &serde_json::json!({"reason": "reload"}),
-        );
-        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
-        // session sitting on a resume that the old runtime refused to admit.
-        self.resume_parked_engine_wakes();
-        Ok(maho_ext_api::ReloadVetoDecision::default())
+        Ok(())
     }
 
     /// The reload `session_start`, settled like any session start so a prompt waits for it.
@@ -20127,11 +20169,7 @@ impl AgentSession {
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         use crate::compaction::compaction as library;
         let to_agent_messages = |messages: &[Value]| {
-            messages
-                .iter()
-                .cloned()
-                .map(session_message_from_value)
-                .collect::<Result<Vec<_>, _>>()
+            runtime_session_messages_from_values(messages.iter().cloned())
                 .map_err(|error| error.to_string())
         };
         let mut cache_friendly = None;
@@ -20216,7 +20254,7 @@ impl AgentSession {
             {
                 let transform = transform.clone();
                 Box::pin(async move {
-                    let messages = messages.into_iter().map(session_message_from_value).collect::<Result<Vec<_>, _>>()
+                    let messages = runtime_session_messages_from_values(messages)
                         .map_err(|error| error.to_string())?;
                     let transformed = transform(messages, signal).await;
                     transformed.iter().map(session_message_to_value).collect::<Result<Vec<_>, _>>()
@@ -20346,13 +20384,18 @@ impl AgentSession {
     /// rebuilt session context. Messages not projected from session history stay unstamped.
     fn session_context_entry_ids(&self, messages: &[AgentMessage]) -> Vec<Option<String>> {
         let context = self.with_session_manager(|manager| manager.current_context());
-        let projected = context
-            .messages
-            .into_iter()
-            .map(|message| session_message_from_value(message).ok());
+        let mut projected = Vec::with_capacity(context.messages.len());
+        let mut projected_entry_ids = Vec::with_capacity(context.entry_ids.len());
+        for (message, entry_id) in context.messages.into_iter().zip(context.entry_ids) {
+            let Some(message) = project_assistant_replay_message(message) else {
+                continue;
+            };
+            projected.push(session_message_from_value(message).ok());
+            projected_entry_ids.push(entry_id);
+        }
         let mut entry_ids: Vec<Option<String>> = messages
             .iter()
-            .zip(projected.zip(context.entry_ids))
+            .zip(projected.into_iter().zip(projected_entry_ids))
             .map(|(message, (projected, entry_id))| {
                 (projected.as_ref() == Some(message)).then_some(entry_id)
             })
@@ -20743,6 +20786,7 @@ impl AgentSession {
             if !values.is_empty() {
                 return values
                     .into_iter()
+                    .filter_map(project_assistant_replay_message)
                     .filter_map(|value| session_message_from_value(value).ok())
                     .collect();
             }
@@ -23078,6 +23122,14 @@ impl AgentSession {
             };
         if options.stream.session_id.is_none() {
             options.stream.session_id = Some(self.session_id());
+        }
+        // senpi#8850 sdk.ts streamFn: a session that keeps no transcript asks subprocess-backed
+        // providers to keep none either.
+        if !self.with_session_manager(|manager| manager.is_persisted()) {
+            options
+                .stream
+                .extra
+                .insert("ephemeralSession".into(), serde_json::json!(true));
         }
         // senpi sdk.ts streamFn: every model request runs in the session cwd, overriding the
         // caller's, so subprocess-backed lanes start there.
@@ -25841,8 +25893,9 @@ impl AgentSession {
         self.with_session_manager_mut(|manager| manager.append_entry_raw(entry));
         let messages = self.with_session_manager(|manager| manager.current_context().messages);
         let agent_messages: Vec<AgentMessage> = messages
-            .iter()
-            .filter_map(|message| serde_json::from_value(message.clone()).ok())
+            .into_iter()
+            .filter_map(project_assistant_replay_message)
+            .filter_map(|message| serde_json::from_value(message).ok())
             .collect();
         self.agent.set_messages(agent_messages);
         self.state().context_usage_cache = None;
@@ -26618,20 +26671,103 @@ impl AgentSession {
 
     /// Emit an event to all listeners.
     pub fn emit(&self, event: AgentSessionEvent) {
-        {
+        let retry_wait = {
             let mut wait = lock(&self.inner.retry_wait);
             *wait = crate::retry_wait::next_retry_wait(
                 wait.clone(),
                 &event,
                 maho_ai::utils::diagnostics::now_ms(),
             );
-        }
+            wait.clone()
+        };
+        self.retry_wait_to_extensions(&event, retry_wait.as_ref());
         lock(&self.inner.provider_wait_timing).observe(&event);
         let carrier = match &event {
             AgentSessionEvent::Agent(event) => self.observe_recovery(event),
             _ => None,
         };
         self.emit_carried(event, carrier);
+    }
+
+    /// The retry wait as extensions see it (senpi#8791): the same wait `session_status` publishes, without the
+    /// provider's words. Fire-and-forget: a slow or failing handler never holds the retry.
+    fn retry_wait_to_extensions(
+        &self,
+        event: &AgentSessionEvent,
+        retry_wait: Option<&crate::retry_wait::RetryWait>,
+    ) {
+        let seen = match event {
+            AgentSessionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => retry_wait.map(|wait| maho_ext_api::ExtensionEvent::AutoRetryStart {
+                attempt: *attempt,
+                max_attempts: *max_attempts,
+                delay_ms: *delay_ms,
+                kind: match wait.kind {
+                    crate::retry_wait::RetryWaitKind::RateLimit => {
+                        maho_ext_api::AutoRetryWaitKind::RateLimit
+                    }
+                    crate::retry_wait::RetryWaitKind::Retry => {
+                        maho_ext_api::AutoRetryWaitKind::Retry
+                    }
+                },
+            }),
+            AgentSessionEvent::AutoRetryEnd {
+                success, attempt, ..
+            } => Some(maho_ext_api::ExtensionEvent::AutoRetryEnd {
+                success: *success,
+                attempt: *attempt,
+            }),
+            _ => None,
+        };
+        let Some(seen) = seen else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut queue = lock(&self.inner.retry_wait_events);
+        // A queue whose reader went away with its runtime hands the event back for a new one.
+        let seen = match queue.as_ref() {
+            Some(sender) => match sender.send(seen) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            None => seen,
+        };
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        *queue = Some(sender);
+        let accessor = self.weak_accessor();
+        runtime.spawn(async move {
+            let mut next = Some(seen);
+            while let Some(seen) = next {
+                let Some(session) = accessor() else {
+                    return;
+                };
+                let kind = seen.kind();
+                if let Some(mut runner) = session.extension_runner_for(kind).await
+                    && let Err(error) = Box::pin(runner.emit(seen)).await
+                {
+                    let mut data = serde_json::Map::new();
+                    data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
+                    data.insert(
+                        "error".to_owned(),
+                        serde_json::Value::from(
+                            error.class.clone().unwrap_or_else(|| "unknown".to_owned()),
+                        ),
+                    );
+                    session
+                        .session_logger
+                        .warn("retry_wait_extension_emit_failed", Some(&data));
+                }
+                // The queue ends with the session: hold no session while waiting for the next event.
+                drop(session);
+                next = events.recv().await;
+            }
+        });
     }
 
     /// senpi `setSessionRecoveryEpoch`: the host lane's nonce; a same-epoch rebind keeps open messages, a new epoch
@@ -29281,12 +29417,7 @@ impl AgentSession {
                     manager.append_configuration_update(effective.as_str());
                 });
                 let context = self.with_session_manager(|manager| manager.current_context());
-                match context
-                    .messages
-                    .into_iter()
-                    .map(session_message_from_value)
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                match runtime_session_messages_from_values(context.messages) {
                     Ok(messages) => {
                         self.agent.set_messages(messages);
                         self.state().message_revision += 1;
@@ -29950,6 +30081,55 @@ pub fn session_message_to_value(message: &AgentMessage) -> Result<Value, serde_j
 fn is_reasoning_configuration_model(model: &Model) -> bool {
     model.id == "gpt-6-astra"
         && matches!(model.provider.as_str(), "openai" | "chatgpt-subscription")
+}
+
+/// Drops incomplete assistant replay blocks before raw session values become runtime messages.
+///
+/// This is the runtime/provider conversion boundary, not the session manager's context
+/// projection: stored entries and `current_context()` stay as written. Null entries and `text`
+/// blocks without a string body are removed from assistant content; valid blocks and metadata
+/// survive, and an assistant message is dropped only when no block survives.
+fn project_assistant_replay_message(mut message: Value) -> Option<Value> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Some(message);
+    }
+    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+        return Some(message);
+    };
+    let is_incomplete = |block: &Value| {
+        block.is_null()
+            || (block.get("type").and_then(Value::as_str) == Some("text")
+                && !block.get("text").is_some_and(Value::is_string))
+    };
+    if !blocks.iter().any(is_incomplete) {
+        return Some(message);
+    }
+    let content: Vec<Value> = blocks
+        .iter()
+        .filter(|block| !is_incomplete(block))
+        .cloned()
+        .collect();
+    if content.is_empty() {
+        return None;
+    }
+    message["content"] = Value::Array(content);
+    Some(message)
+}
+
+/// Converts raw session context messages into the runtime/provider transcript.
+///
+/// Assistant replay projection happens at this typed conversion boundary so session manager
+/// context and stored history remain unchanged.
+pub(crate) fn runtime_session_messages_from_values(
+    values: impl IntoIterator<Item = Value>,
+) -> Result<Vec<AgentMessage>, serde_json::Error> {
+    let mut messages = Vec::new();
+    for value in values {
+        if let Some(value) = project_assistant_replay_message(value) {
+            messages.push(session_message_from_value(value)?);
+        }
+    }
+    Ok(messages)
 }
 
 pub(crate) fn session_message_from_value(
