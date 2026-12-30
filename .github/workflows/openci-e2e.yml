@@ -1,0 +1,168 @@
+name: openci-e2e
+# Temporary end-to-end check of OpenCI runs-on labels (removed after the test).
+on:
+  push:
+    branches: ["openci-e2e/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "e2e:gate | e2e:sizes | e2e:fail | e2e:timeout | e2e:cancel"
+        required: true
+        default: "e2e:gate"
+
+permissions:
+  contents: read
+
+env:
+  SCENARIO: ${{ github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  MHC_RELEASE_PUBKEY_FILE: crates/maho-cli/tests/fixtures/release-test-key/test.pub
+  MHC_RELEASE_CHANNEL: candidate
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  PROTOC_VERSION: "29.3"
+  AST_GREP_VERSION: "0.45.0"
+  SENPI_PIN: f01af134919f0bbf24b2887000e2142dfd290567
+
+jobs:
+  gate:
+    if: contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:gate')
+    runs-on: openci-2vcpu
+    timeout-minutes: 10
+    steps:
+      - run: echo "gate probe $(date -u +%FT%TZ)"; nproc; free -g; uname -a
+
+  size-2:
+    if: contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:sizes')
+    runs-on: openci-2vcpu
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: machine
+        run: |
+          date -u +%FT%TZ | tee start.txt
+          { echo "label=openci-2vcpu"; nproc; free -m; df -h / "$GITHUB_WORKSPACE"; cat /etc/os-release | head -3; uname -a; } | tee sysinfo.txt
+          git log -1 --format='%H %s'
+      - name: docker
+        id: docker
+        continue-on-error: true
+        run: docker version && docker run --rm hello-world
+      - name: cache save
+        uses: actions/cache@v6
+        with:
+          path: oci-cache
+          key: openci-e2e-${{ github.run_id }}
+      - run: mkdir -p oci-cache && echo "saved by ${{ github.run_id }}" > oci-cache/probe.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sysinfo-2vcpu
+          path: sysinfo.txt
+      - run: echo "docker=${{ steps.docker.outcome }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  size-4:
+    needs: size-2
+    if: always() && contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:sizes')
+    runs-on: openci-4vcpu
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: '{ echo "label=openci-4vcpu"; nproc; free -m; df -h /; } | tee sysinfo.txt'
+      - name: docker
+        id: docker
+        continue-on-error: true
+        run: docker version && docker run --rm hello-world
+      - name: cache restore
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: oci-cache
+          key: openci-e2e-${{ github.run_id }}
+      - run: echo "cache-hit=${{ steps.cache.outputs.cache-hit }} docker=${{ steps.docker.outcome }}" | tee -a "$GITHUB_STEP_SUMMARY"; cat oci-cache/probe.txt || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sysinfo-4vcpu
+          path: sysinfo.txt
+
+  size-8:
+    needs: size-4
+    if: always() && contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:sizes')
+    runs-on: openci-8vcpu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: '{ echo "label=openci-8vcpu"; nproc; free -m; df -h /; } | tee sysinfo.txt'
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: openci-e2e-build
+          need-senpi: "false"
+          need-search-tools: "false"
+      - name: build mhc binary
+        run: cargo build -p maho-cli --locked
+      - run: ./target/debug/mhc --version || ls -la target/debug | head
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sysinfo-8vcpu
+          path: sysinfo.txt
+      - if: always()
+        run: df -h / && du -sh target 2>/dev/null || true
+
+  size-16:
+    needs: size-8
+    if: always() && contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:sizes')
+    runs-on: openci-16vcpu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: '{ echo "label=openci-16vcpu"; nproc; free -m; df -h /; } | tee sysinfo.txt'
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: openci-e2e-test
+      - name: install bubblewrap (bash sandbox tests)
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: allow unprivileged user namespaces for bwrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: bwrap smoke
+        run: bwrap --ro-bind / / true
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: select crates (shard 1/6)
+        run: echo "CRATES=$(python3 scripts/ci-shard.py 6 1)" >> "$GITHUB_ENV"
+      - name: build tests
+        run: cargo nextest run --locked --no-run $CRATES
+      - name: run tests (shard 1/6)
+        timeout-minutes: 25
+        env:
+          MHC_REQUIRE_SANDBOX_TEST: "1"
+        run: cargo nextest run --locked --no-fail-fast $CRATES
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sysinfo-16vcpu
+          path: sysinfo.txt
+
+  fail:
+    if: contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:fail')
+    runs-on: openci-2vcpu
+    timeout-minutes: 10
+    steps:
+      - run: echo "this job must fail"; exit 1
+
+  timeout:
+    if: contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:timeout')
+    runs-on: openci-2vcpu
+    timeout-minutes: 2
+    steps:
+      - run: date -u +%FT%TZ; sleep 600; echo "should not reach here"
+
+  cancel:
+    if: contains(github.event_name == 'pull_request' && 'e2e:sizes' || inputs.scenario || github.event.head_commit.message, 'e2e:cancel')
+    runs-on: openci-2vcpu
+    timeout-minutes: 30
+    steps:
+      - run: date -u +%FT%TZ; sleep 1500
