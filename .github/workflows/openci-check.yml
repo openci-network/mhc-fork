@@ -1,0 +1,12 @@
+name: openci-check
+on:
+  push:
+    branches: ["openci-check/**"]
+permissions:
+  contents: read
+jobs:
+  pickup:
+    runs-on: openci-2vcpu
+    timeout-minutes: 5
+    steps:
+      - run: date -u +%FT%TZ; nproc
