@@ -1,5 +1,5 @@
 name: openci-e2e
-# Temporary end-to-end check of OpenCI runs-on labels (removed after the test).
+# Temporary end-to-end check (gate re-check) of OpenCI runs-on labels (removed after the test).
 on:
   push:
     branches: ["openci-e2e/**"]
